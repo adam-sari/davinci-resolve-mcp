@@ -26,8 +26,11 @@ same token and bound to the request's nonce, so a file another program drops in
 the folder is refused here too.
 
 Operations are named, from a fixed table; the names are those of
-`resolve_bridge_ops.ResolveOperations` (a test holds them equal). This first
-surface is read-only: `health`, `get_project`, `list_timelines`, plus `shutdown`.
+`resolve_bridge_ops.ResolveOperations` (a test holds them equal). The surface
+is read-only: `health`, `list_projects`, `get_project`, `list_timelines`,
+`get_timeline`, `list_media` and `get_render_formats`, plus `shutdown`. The
+Lua side has no path policy, so `list_media` never reveals a clip's file path:
+it always reports the Python bridge's `<outside-allowed-roots>` placeholder.
 
 ## Why "unsupported"
 
@@ -106,7 +109,8 @@ WARNING = (
 )
 #: The operations this transport serves. Equal to the Lua OPERATIONS tables;
 #: a test checks both against each other and against resolve_bridge_ops.
-OPERATIONS = ("get_project", "health", "list_timelines", "shutdown")
+OPERATIONS = ("get_project", "get_render_formats", "get_timeline", "health", "list_media", "list_projects",
+              "list_timelines", "shutdown")
 
 #: How long a heartbeat may be old before the loop counts as not running. The
 #: loop beats every 2 s while idle; a long call inside Resolve delays it.
@@ -1008,8 +1012,22 @@ class LuaBridgeClient:
     def get_project(self) -> Dict[str, Any]:
         return self.request("get_project")
 
+    def list_projects(self) -> Dict[str, Any]:
+        return self.request("list_projects")
+
     def list_timelines(self) -> Dict[str, Any]:
         return self.request("list_timelines")
+
+    def get_timeline(self, timeline_name: Optional[str] = None) -> Dict[str, Any]:
+        """One timeline's frames and tracks; the current timeline when no name is given."""
+        return self.request("get_timeline", {} if timeline_name is None else {"timeline_name": timeline_name})
+
+    def list_media(self) -> Dict[str, Any]:
+        """Media-pool clips. `file_path` is always `<outside-allowed-roots>` on this transport."""
+        return self.request("list_media")
+
+    def get_render_formats(self) -> Dict[str, Any]:
+        return self.request("get_render_formats")
 
     def shutdown(self) -> Dict[str, Any]:
         return self.request("shutdown")

@@ -840,7 +840,7 @@ class DataFileTests(unittest.TestCase):
 
     def test_an_unknown_operation_is_refused_by_name(self) -> None:
         self.L.execute("ctx_resolve = {}")
-        for operation in ("call", "__index", "list_media", "OPS", "dispatch"):
+        for operation in ("call", "__index", "save_project", "OPS", "dispatch", "GetProjectManager"):
             payload = {"protocol": "1.0", "id": "x1", "timestamp": 1_800_000_000, "nonce": secrets.token_urlsafe(24),
                        "operation": operation, "arguments": {}}
             source = _envelope(rb.canonical_request(payload), rb.sign_request("t" * 48, payload))
@@ -856,18 +856,53 @@ class DataFileTests(unittest.TestCase):
         self.assertEqual(reply["error"]["code"], "capability_unavailable")
 
 
-# A fake Resolve in Lua, the same shape as the Python FakeTimeline below.
+# A fake Resolve in Lua, the same shape as the Python fakes below (_FakeTimeline,
+# _FakeProject, _FakeManager, _FakeResolve, _FakeFolder, _FakeClip): the two
+# bridges are compared on these, so a change to one side goes in both.
 _FAKE_RESOLVE_LUA = r"""
+local TRACKS = { video = 2, audio = 1, subtitle = 0 }
 local function timeline(name, i)
   return { GetName = function() return name end, GetStartFrame = function() return 86400 end,
-           GetEndFrame = function() return 86400 + i * 100 end }
+           GetEndFrame = function() return 86400 + i * 100 end,
+           GetStartTimecode = function() return "01:00:00:00" end,
+           GetTrackCount = function(_, kind) return TRACKS[kind] end,
+           GetTrackName = function(_, kind, index) return kind:sub(1, 1):upper() .. index end,
+           GetIsTrackEnabled = function(_, kind, index) return index ~= 2 end,
+           GetIsTrackLocked = function(_, kind) return kind == "audio" end }
 end
 fake_timelines = {}
 for i, name in ipairs(FAKE_TIMELINE_NAMES) do fake_timelines[i] = timeline(name, i) end
+local function clip(name, props)
+  return { GetName = function() return name end, GetClipProperty = function() return props end }
+end
+local function folder(id)
+  local f = { clips = {}, subs = {} }
+  f.GetUniqueId = function() return id end
+  f.GetClipList = function() return f.clips end
+  f.GetSubFolderList = function() return f.subs end
+  return f
+end
+local root, s1, s2 = folder("root"), folder("s1"), folder("s2")
+root.clips = {
+  clip("A", { ["File Path"] = "C:/media/a.mov", Duration = "00:00:10:00", FPS = 24, Resolution = "1920x1080" }),
+  clip("B é", { ["File Path"] = "C:/media/b.wav", Duration = "00:01:00:00", FPS = 23.976, Resolution = "" }),
+}
+root.subs = { s1, s2 }
+s1.clips = { clip("C", { ["File Path"] = "C:/media/c.mov", Duration = "00:00:01:00", FPS = 25, Resolution = "3840x2160" }) }
+s1.subs = { root }       -- a cycle: walked once
+s2.clips = { clip("D", { ["File Path"] = "", Duration = "00:00:02:00", FPS = 30 }) } -- no Resolution
+s2.subs = { s1 }         -- listed twice: walked once
+local pool = { GetRootFolder = function() return root end }
 local project = { GetName = function() return FAKE_PROJECT end, GetTimelineCount = function() return #fake_timelines end,
   GetTimelineByIndex = function(_, i) return fake_timelines[i] end,
-  GetCurrentTimeline = function() return fake_timelines[#fake_timelines] end }
-local pm = { GetCurrentProject = function() if py_no_project() then return nil end return project end }
+  GetCurrentTimeline = function() return fake_timelines[#fake_timelines] end,
+  GetMediaPool = function() return pool end,
+  GetRenderFormats = function() return { MP4 = "mp4", QuickTime = "mov", ["Ü"] = "x" } end,
+  GetCurrentRenderFormatAndCodec = function() return { format = "mp4", codec = "H264" } end }
+local pm = { GetCurrentProject = function() if py_no_project() then return nil end return project end,
+  GetCurrentFolder = function() return "Clients" end,
+  GetProjectListInCurrentFolder = function() return { FAKE_PROJECT, "Other é" } end,
+  GetCurrentDatabase = function() return { DbType = "Disk", DbName = "Local Database", IpAddress = "10.0.0.5" } end }
 fake_prefs = {}
 fakefu = { SetPrefs = function(_, k, v) fake_prefs[k] = v end,
            SavePrefs = function(_, path) py_save_prefs(path, fake_prefs["Global.ResolveMCPLuaBridge.Reply"] or "") end }
@@ -877,6 +912,9 @@ resolve = { GetProjectManager = function() return pm end, GetProductName = funct
 bmd = { fileexists = function(p) return py_exists(p) end, wait = function(s) py_wait(s) end,
         createuuid = function() return py_uuid() end }
 """
+
+
+_TRACKS = {"video": 2, "audio": 1, "subtitle": 0}
 
 
 class _FakeTimeline:
@@ -892,10 +930,74 @@ class _FakeTimeline:
     def GetEndFrame(self):
         return 86400 + self._index * 100
 
+    def GetStartTimecode(self):
+        return "01:00:00:00"
+
+    def GetTrackCount(self, kind):
+        return _TRACKS[kind]
+
+    def GetTrackName(self, kind, index):
+        return f"{kind[0].upper()}{index}"
+
+    def GetIsTrackEnabled(self, kind, index):
+        return index != 2
+
+    def GetIsTrackLocked(self, kind, index):
+        return kind == "audio"
+
+
+class _FakeClip:
+    def __init__(self, name: str, props: dict) -> None:
+        self._name, self._props = name, props
+
+    def GetName(self):
+        return self._name
+
+    def GetClipProperty(self):
+        return dict(self._props)
+
+
+class _FakeFolder:
+    def __init__(self, unique: str) -> None:
+        self._unique, self.clips, self.subs = unique, [], []
+
+    def GetUniqueId(self):
+        return self._unique
+
+    def GetClipList(self):
+        return list(self.clips)
+
+    def GetSubFolderList(self):
+        return list(self.subs)
+
+
+def _fake_media_root() -> _FakeFolder:
+    root, s1, s2 = _FakeFolder("root"), _FakeFolder("s1"), _FakeFolder("s2")
+    root.clips = [
+        _FakeClip("A", {"File Path": "C:/media/a.mov", "Duration": "00:00:10:00", "FPS": 24, "Resolution": "1920x1080"}),
+        _FakeClip("B é", {"File Path": "C:/media/b.wav", "Duration": "00:01:00:00", "FPS": 23.976, "Resolution": ""}),
+    ]
+    root.subs = [s1, s2]
+    s1.clips = [_FakeClip("C", {"File Path": "C:/media/c.mov", "Duration": "00:00:01:00", "FPS": 25,
+                                "Resolution": "3840x2160"})]
+    s1.subs = [root]
+    s2.clips = [_FakeClip("D", {"File Path": "", "Duration": "00:00:02:00", "FPS": 30})]
+    s2.subs = [s1]
+    return root
+
+
+class _FakeMediaPool:
+    def __init__(self) -> None:
+        self._root = _fake_media_root()
+
+    def GetRootFolder(self):
+        return self._root
+
 
 class _FakeProject:
     def __init__(self, name: str, timelines: list) -> None:
         self._name, self._timelines = name, timelines
+        self._pool = _FakeMediaPool()
 
     def GetName(self):
         return self._name
@@ -909,6 +1011,15 @@ class _FakeProject:
     def GetCurrentTimeline(self):
         return self._timelines[-1] if self._timelines else None
 
+    def GetMediaPool(self):
+        return self._pool
+
+    def GetRenderFormats(self):
+        return {"MP4": "mp4", "QuickTime": "mov", "Ü": "x"}
+
+    def GetCurrentRenderFormatAndCodec(self):
+        return {"format": "mp4", "codec": "H264"}
+
 
 class _FakeManager:
     def __init__(self, project) -> None:
@@ -916,6 +1027,15 @@ class _FakeManager:
 
     def GetCurrentProject(self):
         return self._project
+
+    def GetCurrentFolder(self):
+        return "Clients"
+
+    def GetProjectListInCurrentFolder(self):
+        return [self._project.GetName(), "Other é"]
+
+    def GetCurrentDatabase(self):
+        return {"DbType": "Disk", "DbName": "Local Database", "IpAddress": "10.0.0.5"}
 
 
 class _FakeResolve:
@@ -1031,6 +1151,38 @@ class EndToEndTests(unittest.TestCase):
         timelines = self.client.list_timelines()
         self.assertEqual([t["name"] for t in timelines["timelines"]], ["Edit 1", "Montage é 😀"])
         self.assertFalse(timelines["truncated"])
+
+    def test_the_other_read_operations(self) -> None:
+        projects = self.client.list_projects()
+        self.assertEqual(projects["projects"], ["Demo Project", "Other é"])
+        self.assertEqual(projects["database"], {"DbType": "Disk", "DbName": "Local Database"})
+        self.assertNotIn("IpAddress", json.dumps(projects))
+        current = self.client.get_timeline()
+        self.assertEqual(current["name"], "Montage é 😀")
+        self.assertEqual([(t["type"], t["index"]) for t in current["tracks"]], [("video", 1), ("video", 2), ("audio", 1)])
+        self.assertEqual(self.client.get_timeline("Edit 1")["end_frame"], 86500)
+        media = self.client.list_media()
+        self.assertEqual([c["name"] for c in media["clips"]], ["A", "B é", "D", "C"])
+        self.assertEqual({c["file_path"] for c in media["clips"]}, {"<outside-allowed-roots>"})
+        self.assertNotIn("C:/media", json.dumps(media))
+        self.assertFalse(media["truncated"])
+        self.assertEqual(self.client.get_render_formats()["current"], {"format": "mp4", "codec": "H264"})
+
+    def test_an_unknown_timeline_is_not_found_through_the_client(self) -> None:
+        for name, message in (("Nope", "timeline 'Nope' was not found"), ("x" * 100_000, None),
+                              # cut at 300 characters, as resolve_bridge cuts it, not mid-character
+                              ("é" * 3000, ("timeline '" + "é" * 3000)[:300])):
+            with self.subTest(name=name[:10]), self.assertRaises(BridgeCallError) as caught:
+                self.client.get_timeline(name)
+            self.assertEqual(caught.exception.code, "not_found")
+            if message:
+                self.assertEqual(caught.exception.message, message)
+        with self.assertRaises(BridgeCallError) as caught:
+            self.client.request("get_timeline", {"timeline_name": ["Edit 1"]})
+        self.assertEqual((caught.exception.code, caught.exception.message),
+                         ("not_found", "timeline ['Edit 1'] was not found"))
+        # The loop serves on.
+        self.assertEqual(self.client.get_timeline("Edit 1")["name"], "Edit 1")
 
     def test_health_reports_the_unsupported_tier_and_the_build(self) -> None:
         health = self.client.health()
@@ -1276,6 +1428,220 @@ class ShapeParityTests(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertEqual(lua_health[key], py_health[key])
         self.assertTrue(set(lua_health["operations"]) <= set(py_health["operations"]))
+
+
+    def test_the_other_read_operations_match_the_python_surface(self) -> None:
+        names = ["Edit 1", "Montage é 😀", "Third"]
+        python = rbo.ResolveOperations(
+            _FakeResolve(_FakeProject("Demo Project", [_FakeTimeline(n, i) for i, n in enumerate(names, 1)])),
+            media_roots=[tempfile.gettempdir()], output_roots=[tempfile.gettempdir()])
+        loop = LoopHarness(timelines=names)
+        self.addCleanup(loop.stop)
+        loop.start()
+        client = loop.client(timeout=10)
+        roundtrip = lambda value: json.loads(json.dumps(value))  # noqa: E731
+        for operation, arguments in (
+            ("list_projects", {}),
+            ("get_timeline", {}),
+            ("get_timeline", {"timeline_name": "Edit 1"}),
+            ("get_timeline", {"timeline_name": "Montage é 😀"}),
+            ("list_media", {}),
+            ("get_render_formats", {}),
+        ):
+            with self.subTest(operation=operation, arguments=arguments):
+                self.assertEqual(client.request(operation, arguments),
+                                 roundtrip(python.dispatch(operation, arguments)))
+
+
+def _fake_lua_runtime(names=("Edit 1", "Montage é 😀"), *, no_project: bool = False):
+    """The Lua module and the Lua fake Resolve in one runtime, no loop: ops called directly."""
+    L, M = _runtime()
+    g = L.globals()
+    g.py_exists = lambda p: False
+    g.py_wait = lambda s: None
+    g.py_uuid = lambda: "u" * 16
+    g.py_save_prefs = lambda path, value: None
+    g.py_no_project = lambda: no_project
+    g.FAKE_PROJECT = "Demo Project"
+    g.FAKE_TIMELINE_NAMES = L.table(*names)
+    L.execute(_FAKE_RESOLVE_LUA)
+    L.execute("""
+      -- Every argument any Resolve method receives, as text.
+      resolve_args = {}
+      local function spy(obj)
+        local s = {}
+        for k, fn in pairs(obj) do
+          if type(fn) == "function" then
+            s[k] = function(_, ...)
+              for i = 1, select("#", ...) do resolve_args[#resolve_args + 1] = tostring((select(i, ...))) end
+              local r = fn(obj, ...)
+              if type(r) ~= "table" then return r end
+              for _, x in pairs(r) do if type(x) == "function" then return spy(r) end end
+              local out = {}
+              for key, x in pairs(r) do
+                local wraps = false
+                if type(x) == "table" then for _, y in pairs(x) do if type(y) == "function" then wraps = true end end end
+                out[key] = wraps and spy(x) or x
+              end
+              return out
+            end
+          end
+        end
+        return s
+      end
+      spied_resolve = spy(resolve)
+      function run_op(M, op, args)
+        local ctx = { resolve = spied_resolve, session = "s", primitives = {} }
+        local ok, r = pcall(M.dispatch, ctx, op, args)
+        if ok then return M.encode({ ok = true, result = r }) end
+        if type(r) ~= "table" then return M.encode({ ok = false, code = "lua_error", message = tostring(r) }) end
+        return M.encode({ ok = false, code = r.code, message = r.message })
+      end
+    """)
+    return L, M
+
+
+@needs_luajit
+class ArgumentParityTests(unittest.TestCase):
+    """`timeline_name` is read exactly as resolve_bridge_ops._timeline reads it."""
+
+    NAMES = ["Edit 1", "Montage é 😀", "it's", 'say "hi"', "Dup", "Dup", "tab\there"]
+
+    def setUp(self) -> None:
+        self.L, self.M = _fake_lua_runtime(self.NAMES)
+        self.python = rbo.ResolveOperations(
+            _FakeResolve(_FakeProject("Demo Project", [_FakeTimeline(n, i) for i, n in enumerate(self.NAMES, 1)])),
+            media_roots=[tempfile.gettempdir()], output_roots=[tempfile.gettempdir()])
+
+    def lua(self, operation: str, arguments: dict) -> dict:
+        decoded = _first(self.M.decode_canonical(_canonical(arguments)))
+        self.assertIsNotNone(decoded)
+        outcome = json.loads(self.L.globals().run_op(self.M, operation, decoded))
+        if not outcome["ok"]:
+            outcome["message"] = self.M.cut_chars(outcome["message"], 300)  # as `handle` puts it in the reply
+        return outcome
+
+    def py(self, operation: str, arguments: dict) -> dict:
+        # What the Python bridge reads: the canonical (sorted-key) JSON, decoded.
+        arguments = json.loads(_canonical(arguments))
+        try:
+            return {"ok": True, "result": json.loads(json.dumps(self.python.dispatch(operation, arguments)))}
+        except rbo.OperationError as exc:
+            return {"ok": False, "code": exc.code, "message": str(exc)[:300]}
+
+    CASES = [
+        # absent or anything Python reads as false: the current timeline
+        {}, {"timeline_name": None}, {"timeline_name": ""}, {"timeline_name": 0}, {"timeline_name": False},
+        {"timeline_name": []}, {"timeline_name": {}}, {"timeline_name": 0.0},
+        # found by name
+        {"timeline_name": "Edit 1"}, {"timeline_name": "Montage é 😀"}, {"timeline_name": "it's"},
+        {"timeline_name": 'say "hi"'}, {"timeline_name": "tab\there"},
+        # duplicates refuse
+        {"timeline_name": "Dup"},
+        # unknown, and wrong types: not_found with Python's repr in the message
+        {"timeline_name": "Nope"}, {"timeline_name": "edit 1"}, {"timeline_name": " Edit 1"},
+        {"timeline_name": 123}, {"timeline_name": -7}, {"timeline_name": 1.5}, {"timeline_name": True},
+        {"timeline_name": [1, "a", None, False]}, {"timeline_name": {"b": [2], "a": "x"}},
+        {"timeline_name": "back\\slash"}, {"timeline_name": "quote' and \""}, {"timeline_name": "nl\nret\r\x01\x7f"},
+        {"timeline_name": "zero\u200bwidth\u00a0nbsp\u2028line\ufeff"}, {"timeline_name": "😀日本"},
+        {"timeline_name": "\U000e0041 tag \ue000 private"},
+        # huge: refused unscanned, same code, same (cut) message
+        {"timeline_name": "x" * 5000}, {"timeline_name": "é" * 3000}, {"timeline_name": ["y" * 4000]},
+        {"timeline_name": "Edit 1", "other": 1},
+    ]
+
+    def test_get_timeline_arguments_match_python(self) -> None:
+        for arguments in self.CASES:
+            with self.subTest(arguments=repr(arguments)[:80]):
+                self.assertEqual(self.lua("get_timeline", arguments), self.py("get_timeline", arguments))
+
+    def test_no_current_timeline_and_no_project(self) -> None:
+        L, M = _fake_lua_runtime(())
+        decoded = _first(M.decode_canonical("{}"))
+        self.assertEqual(json.loads(L.globals().run_op(M, "get_timeline", decoded))["code"], "no_timeline")
+        python = rbo.ResolveOperations(_FakeResolve(_FakeProject("P", [])), media_roots=[tempfile.gettempdir()],
+                                       output_roots=[tempfile.gettempdir()])
+        with self.assertRaises(rbo.OperationError) as caught:
+            python.dispatch("get_timeline", {})
+        self.assertEqual(caught.exception.code, "no_timeline")
+        L, M = _fake_lua_runtime(no_project=True)
+        for operation in ("get_timeline", "list_media", "get_render_formats"):
+            with self.subTest(operation=operation):
+                outcome = json.loads(L.globals().run_op(M, operation, _first(M.decode_canonical('{"timeline_name":"x"}'))))
+                self.assertEqual(outcome["code"], "no_project")
+
+    def test_arguments_never_reach_resolve(self) -> None:
+        sentinel = "SENTINEL-" + secrets.token_hex(4)
+        for operation in ("get_timeline", "list_projects", "list_media", "get_render_formats"):
+            for value in (sentinel, [sentinel], {sentinel: sentinel}, sentinel * 2000):
+                self.lua(operation, {"timeline_name": value, sentinel: sentinel})
+        passed = list(self.L.eval("resolve_args").values())
+        self.assertTrue(passed, "the spy saw Resolve calls")
+        self.assertFalse([a for a in passed if sentinel in a], "a request argument was passed to Resolve")
+        # Only the fixed track kinds and integer indexes ever go in.
+        self.assertTrue(all(a in ("video", "audio", "subtitle") or a.isdigit() for a in passed), passed)
+
+    def test_other_operations_ignore_arguments_as_python_does(self) -> None:
+        for operation in ("list_projects", "list_media", "get_render_formats"):
+            with self.subTest(operation=operation):
+                self.assertEqual(self.lua(operation, {"timeline_name": 5, "x": ["y"]}), self.py(operation, {}))
+
+    def test_arguments_that_are_not_an_object_are_refused(self) -> None:
+        # null is read as {} before dispatch, as Python does (see handle).
+        for text in ("[]", '"x"', "1", "true"):
+            with self.subTest(text=text):
+                outcome = json.loads(self.L.globals().run_op(self.M, "get_timeline", _first(self.M.decode_canonical(text))))
+                self.assertEqual(outcome["code"], "invalid_arguments")
+
+    def test_repr_matches_python(self) -> None:
+        samples = ["", "a", "it's", 'say "hi"', "both ' and \"", "\\", "\t\n\r\x00\x1f\x7f", "é日😀",
+                   "\x80\x9f\xa0\xad", "\u200b\u2028\u2029\u3000\ufeff\ue000", "\U0010fffd", 0, -12,
+                   2 ** 53 - 1, 1.5, -0.25, 1e-07, 1e16 + 2, True, False, None, [], {}, [1, [2, ["x"]]],
+                   {"b": 1, "a": [None]}]
+        for value in samples:
+            with self.subTest(value=value):
+                decoded = _first(self.M.decode_canonical(_canonical({"v": value})))
+                self.assertEqual(self.M.py_repr(decoded["v"]), repr(json.loads(_canonical(value))))
+
+
+@needs_luajit
+class ReadCapTests(unittest.TestCase):
+    """Caps hold, and a cut list says so."""
+
+    def setUp(self) -> None:
+        self.L, self.M = _fake_lua_runtime(["T%d" % i for i in range(1, 6)])
+        self.M.MAX_ITEMS = 2
+
+    def run_op(self, operation: str, arguments: str = "{}") -> dict:
+        outcome = json.loads(self.L.globals().run_op(self.M, operation, _first(self.M.decode_canonical(arguments))))
+        self.assertTrue(outcome["ok"], outcome)
+        return outcome["result"]
+
+    def test_list_media_stops_at_the_cap(self) -> None:
+        media = self.run_op("list_media")
+        self.assertEqual([c["name"] for c in media["clips"]], ["A", "B é"])
+        self.assertTrue(media["truncated"])
+
+    def test_list_projects_says_when_cut(self) -> None:
+        self.assertNotIn("truncated", self.run_op("list_projects"))
+        self.M.MAX_ITEMS = 1
+        projects = self.run_op("list_projects")
+        self.assertEqual(projects["projects"], ["Demo Project"])
+        self.assertTrue(projects["truncated"])
+
+    def test_get_timeline_tracks_and_render_formats_say_when_cut(self) -> None:
+        timeline = self.run_op("get_timeline")
+        self.assertEqual(len(timeline["tracks"]), 2)
+        self.assertTrue(timeline["truncated"])
+        formats = self.run_op("get_render_formats")
+        self.assertEqual(sorted(formats["formats"]), ["MP4", "QuickTime"])
+        self.assertTrue(formats["truncated"])
+
+    def test_a_name_beyond_the_scanned_timelines_says_so(self) -> None:
+        outcome = json.loads(self.L.globals().run_op(self.M, "get_timeline",
+                                                     _first(self.M.decode_canonical('{"timeline_name":"T5"}'))))
+        self.assertEqual(outcome["code"], "not_found")
+        self.assertIn("among the first 2 timelines", outcome["message"])
 
 
 class InstallerOptInTests(unittest.TestCase):

@@ -4,6 +4,10 @@
     python scripts/resolve_lua_bridge.py health      # the bridge's health op
     python scripts/resolve_lua_bridge.py project     # current project name, timeline count
     python scripts/resolve_lua_bridge.py timelines   # timeline list
+    python scripts/resolve_lua_bridge.py projects    # projects in the current folder, database
+    python scripts/resolve_lua_bridge.py timeline    # current timeline's tracks; --name N or --index I
+    python scripts/resolve_lua_bridge.py media       # media-pool clips (file paths are never shown)
+    python scripts/resolve_lua_bridge.py render-formats
     python scripts/resolve_lua_bridge.py stop        # signed shutdown; the Console is free again
     python scripts/resolve_lua_bridge.py bench -n 50 # round-trip and signing cost
 
@@ -80,9 +84,31 @@ def bench(client: lua.LuaBridgeClient, count: int) -> dict:
     return results
 
 
+def _timeline_name(client: lua.LuaBridgeClient, args: argparse.Namespace):
+    """The name to ask `get_timeline` for: --name, the name at --index, or None (current).
+
+    The bridge addresses timelines by name only, as the Python bridge does, so an
+    index is turned into that timeline's name here; a name that more than one
+    timeline carries is then refused by the bridge as `ambiguous_locator`.
+    """
+    if args.index is None:
+        return args.name
+    for timeline in client.list_timelines().get("timelines", []):
+        if timeline.get("index") == args.index:
+            name = timeline.get("name")
+            if not isinstance(name, str) or not name:
+                raise BridgeCallError("not_found", f"timeline {args.index} has no name to address it by")
+            return name
+    raise BridgeCallError("not_found", f"no timeline at index {args.index}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("status", "health", "project", "timelines", "stop", "bench"))
+    parser.add_argument("command", choices=("status", "health", "project", "timelines", "projects", "timeline",
+                                            "media", "render-formats", "stop", "bench"))
+    which = parser.add_mutually_exclusive_group()
+    which.add_argument("--name", help="timeline: the timeline with this exact name")
+    which.add_argument("--index", type=int, help="timeline: the timeline at this 1-based index (see `timelines`)")
     parser.add_argument("-n", type=int, default=20, help="round trips per operation for bench")
     parser.add_argument("--timeout", type=float, default=None, help="seconds to wait for one reply")
     args = parser.parse_args()
@@ -99,6 +125,14 @@ def main() -> int:
             _print(client.get_project())
         elif args.command == "timelines":
             _print(client.list_timelines())
+        elif args.command == "projects":
+            _print(client.list_projects())
+        elif args.command == "timeline":
+            _print(client.get_timeline(_timeline_name(client, args)))
+        elif args.command == "media":
+            _print(client.list_media())
+        elif args.command == "render-formats":
+            _print(client.get_render_formats())
         elif args.command == "stop":
             _print(client.shutdown())
         elif args.command == "bench":

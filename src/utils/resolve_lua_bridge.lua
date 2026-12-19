@@ -49,16 +49,19 @@ M.NONCE_RETENTION_FACTOR = 2        -- resolve_bridge._NONCE_RETENTION_FACTOR
 M.NONCE_CAPACITY = 8192
 M.MAX_ITEMS = 8192                  -- resolve_bridge_ops.DEFAULT_MAX_ITEMS
 M.MAX_JSON_DEPTH = 32
+M.MAX_NAME_BYTES = 4096             -- longest timeline_name compared; see timeline_from()
 M.HEARTBEAT_SECONDS = 2
 M.LOOKAHEAD = 8                     -- request numbers checked past the expected one
 M.PREF_KEY = "Global.ResolveMCPLuaBridge.Reply"
 
 -- The operations, by name. Names match resolve_bridge_ops.ResolveOperations, and
--- get_project/list_timelines return the same shapes (a test runs both on the same
--- fake). `health` differs on purpose: it reports tier, transport, primitives and
--- limits instead of the Python bridge's path policy. A test asserts every name
--- here exists there with the same read/write/lifecycle class.
-M.READ_OPERATIONS = { "health", "get_project", "list_timelines" }
+-- all but `health` return the same shapes (a test runs both on equivalent fakes).
+-- `health` differs on purpose: it reports tier, transport, primitives and limits
+-- instead of the Python bridge's path policy. A test asserts every name here
+-- exists there with the same read/write/lifecycle class.
+M.READ_OPERATIONS = {
+  "health", "list_projects", "get_project", "list_timelines", "get_timeline", "list_media", "get_render_formats",
+}
 M.WRITE_OPERATIONS = {}
 M.LIFECYCLE_OPERATIONS = { "shutdown" }
 
@@ -293,6 +296,21 @@ local function utf8_char(cp)
   if cp < 0x10000 then return char(0xE0 + floor(cp / 4096), 0x80 + floor(cp / 64) % 64, 0x80 + cp % 64) end
   return char(0xF0 + floor(cp / 262144), 0x80 + floor(cp / 4096) % 64, 0x80 + floor(cp / 64) % 64, 0x80 + cp % 64)
 end
+
+-- The first `n` characters (UTF-8 code points) of `s`, as Python's str[:n]:
+-- error messages are cut the way resolve_bridge cuts them, never mid-character.
+local function cut_chars(s, n)
+  local count = 0
+  for i = 1, #s do
+    local b = byte(s, i)
+    if b < 0x80 or b >= 0xC0 then
+      count = count + 1
+      if count > n then return sub(s, 1, i - 1) end
+    end
+  end
+  return s
+end
+M.cut_chars = cut_chars
 
 local UNESCAPE = { ['"'] = '"', ["\\"] = "\\", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
 
@@ -706,6 +724,298 @@ function OPS.list_timelines(ctx)
   return { timelines = timelines, total = count, truncated = count > M.MAX_ITEMS }
 end
 
+-- ── helpers for the ops below, which mirror resolve_bridge_ops closely ───────
+
+-- Python's `_call` on None: a missing object is "does not expose", not a nil.
+local function call_strict(obj, method, ...)
+  if obj == nil then fail("capability_unavailable", "Resolve does not expose " .. method .. " in this build") end
+  return call(obj, method, ...)
+end
+
+-- Python truthiness of a decoded JSON value (or of what Resolve returned).
+local function falsy(v)
+  return v == nil or v == NULL or v == false or v == 0 or v == "" or (type(v) == "table" and next(v) == nil)
+end
+
+-- A value Resolve returned, as JSON-safe data: a table becomes an array (keys
+-- exactly 1..n) or an object (any other keys, as strings, sorted so a cap keeps
+-- the same entries every time), at most M.MAX_ITEMS entries each; nil becomes
+-- null. Scalars and live objects pass through (encode writes the latter as
+-- "<userdata>"). The second value says whether anything was left out.
+local function to_data(v, depth)
+  depth = depth or 0
+  if v == nil then return NULL, false end
+  if type(v) ~= "table" or v == NULL then return v, false end
+  if depth >= 8 then return "<table>", true end
+  local n = 0
+  for _ in pairs(v) do n = n + 1 end
+  if getmetatable(v) == ARRAY or (n > 0 and n == #v) then
+    local out, cut = array(), n > M.MAX_ITEMS
+    for i = 1, math.min(n, M.MAX_ITEMS) do
+      local item, c = to_data(v[i], depth + 1)
+      out[i] = item
+      cut = cut or c
+    end
+    return out, cut
+  end
+  local names, by_name = {}, {}
+  for k in pairs(v) do
+    local s = tostring(k)
+    if by_name[s] == nil then by_name[s] = k names[#names + 1] = s end
+  end
+  sort(names)
+  local out, cut = {}, #names > M.MAX_ITEMS
+  for i = 1, math.min(#names, M.MAX_ITEMS) do
+    local item, c = to_data(v[by_name[names[i]]], depth + 1)
+    out[names[i]] = item
+    cut = cut or c
+  end
+  return out, cut
+end
+
+local function data_of(v)
+  return (to_data(v))
+end
+
+-- Code points Python's str.isprintable() rejects, beyond ASCII controls:
+-- C1 controls, separators (Zs/Zl/Zp), format characters (Cf), private use (Co)
+-- and noncharacters. Unassigned code points (Cn) are not tracked, so repr of a
+-- name holding one shows it raw where Python would escape it.
+local NOT_PRINTABLE = {
+  { 0x80, 0xA0 }, { 0xAD, 0xAD }, { 0x600, 0x605 }, { 0x61C, 0x61C }, { 0x6DD, 0x6DD }, { 0x70F, 0x70F },
+  { 0x8E2, 0x8E2 }, { 0x1680, 0x1680 }, { 0x180E, 0x180E }, { 0x2000, 0x200F }, { 0x2028, 0x202F },
+  { 0x205F, 0x2064 }, { 0x2066, 0x206F }, { 0x3000, 0x3000 }, { 0xD800, 0xF8FF }, { 0xFDD0, 0xFDEF },
+  { 0xFEFF, 0xFEFF }, { 0xFFF9, 0xFFFB }, { 0xFFFE, 0xFFFF }, { 0x110BD, 0x110BD }, { 0x110CD, 0x110CD },
+  { 0x13430, 0x1343F }, { 0x1BCA0, 0x1BCA3 }, { 0x1D173, 0x1D17A }, { 0xE0001, 0xE0001 },
+  { 0xE0020, 0xE007F }, { 0xF0000, 0x10FFFF },
+}
+
+local function py_printable(cp)
+  for i = 1, #NOT_PRINTABLE do
+    local range = NOT_PRINTABLE[i]
+    if cp >= range[1] and cp <= range[2] then return false end
+  end
+  return true
+end
+
+-- Python's repr() of a decoded JSON value, for error messages that must read
+-- exactly as resolve_bridge_ops writes them (`f"timeline {name!r} ..."`). Stops
+-- once `out` holds more than `limit` characters: a reply message is cut at 300.
+-- Lua has one number type, so a float with an integral value (2.0) reads as 2.
+local function py_repr(v, out, limit, depth)
+  local function put(s, chars) out[#out + 1] = s out.n = (out.n or 0) + (chars or #s) end
+  if (out.n or 0) > limit then return end
+  local t = type(v)
+  if v == nil or v == NULL then put("None")
+  elseif t == "boolean" then put(v and "True" or "False")
+  elseif t == "number" then
+    put((v == floor(v) and math.abs(v) < 2 ^ 53) and format("%d", v) or encode_number(v))
+  elseif t == "string" then
+    local quote = (find(v, "'", 1, true) and not find(v, '"', 1, true)) and '"' or "'"
+    put(quote)
+    for cp in utf8_codepoints(v) do
+      if (out.n or 0) > limit then return end
+      if cp == 92 then put("\\\\")
+      elseif cp == byte(quote) then put("\\" .. quote)
+      elseif cp == 9 then put("\\t")
+      elseif cp == 10 then put("\\n")
+      elseif cp == 13 then put("\\r")
+      elseif cp < 32 or cp == 127 then put(format("\\x%02x", cp))
+      elseif cp < 127 then put(char(cp))
+      elseif py_printable(cp) then put(utf8_char(cp), 1)
+      elseif cp <= 0xFF then put(format("\\x%02x", cp))
+      elseif cp <= 0xFFFF then put(format("\\u%04x", cp))
+      else put(format("\\U%08x", cp)) end
+    end
+    put(quote)
+  elseif t == "table" and depth < M.MAX_JSON_DEPTH then
+    if getmetatable(v) == ARRAY then
+      put("[")
+      for i = 1, #v do
+        if i > 1 then put(", ") end
+        py_repr(v[i], out, limit, depth + 1)
+      end
+      put("]")
+    else
+      local keys = {}
+      for k in pairs(v) do keys[#keys + 1] = tostring(k) end
+      sort(keys) -- json.loads keeps the file's order, which canonical JSON sorted
+      put("{")
+      for i, k in ipairs(keys) do
+        if i > 1 then put(", ") end
+        py_repr(k, out, limit, depth + 1)
+        put(": ")
+        py_repr(v[k], out, limit, depth + 1)
+      end
+      put("}")
+    end
+  else
+    put("...")
+  end
+end
+
+local function repr(v)
+  local out = { n = 0 }
+  py_repr(v, out, 400, 0)
+  out.n = nil
+  return concat(out)
+end
+M.py_repr = repr
+
+-- resolve_bridge_ops._timeline, check for check: no name (anything Python
+-- reads as false) means the current timeline; otherwise exactly one timeline
+-- of that name. The name is only ever compared with what GetName returns; it is
+-- never passed to Resolve. A name that is not a string, or is longer than
+-- M.MAX_NAME_BYTES, cannot equal a timeline's name here, so it gets Python's
+-- `not_found` without a scan (Python would scan and find nothing).
+local function timeline_from(ctx, arguments)
+  local project = current_project(ctx)
+  local name = arguments.timeline_name
+  if falsy(name) then
+    local timeline = call(project, "GetCurrentTimeline")
+    if timeline == nil then fail("no_timeline", "no current timeline is selected") end
+    return timeline
+  end
+  if type(name) ~= "string" or #name > M.MAX_NAME_BYTES then
+    fail("not_found", "timeline " .. repr(name) .. " was not found")
+  end
+  local count = floor(tonumber(call(project, "GetTimelineCount")) or 0)
+  local found, matches = nil, 0
+  for index = 1, math.min(count, M.MAX_ITEMS) do
+    local candidate = call(project, "GetTimelineByIndex", index)
+    if candidate ~= nil and call(candidate, "GetName") == name then
+      matches = matches + 1
+      found = found or candidate
+    end
+  end
+  if matches == 0 then
+    local scope = count > M.MAX_ITEMS and (" among the first " .. M.MAX_ITEMS .. " timelines") or ""
+    fail("not_found", "timeline " .. repr(name) .. " was not found" .. scope)
+  end
+  if matches > 1 then
+    -- Resolve permits duplicate timeline names; acting on an arbitrary one of
+    -- them is exactly the kind of silent wrong-target this refuses.
+    fail("ambiguous_locator", "more than one timeline is named " .. repr(name))
+  end
+  return found
+end
+
+function OPS.list_projects(ctx)
+  local manager = project_manager(ctx)
+  local current = call(manager, "GetCurrentProject")
+  local database = call(manager, "GetCurrentDatabase")
+  if falsy(database) then
+    database = {}
+  elseif type(database) == "table" then
+    -- The database server's address stays inside Resolve, as in Python.
+    local copy = {}
+    for k, v in pairs(database) do
+      if k ~= "IpAddress" then copy[k] = v end
+    end
+    database = data_of(copy)
+  end
+  local list = call(manager, "GetProjectListInCurrentFolder")
+  local projects, total = array(), 0
+  if type(list) == "table" then
+    total = #list
+    for i = 1, math.min(total, M.MAX_ITEMS) do projects[i] = data_of(list[i]) end
+  end
+  local reply = {
+    folder = data_of(call(manager, "GetCurrentFolder")),
+    projects = projects,
+    current_project = current and data_of(call(current, "GetName")) or NULL,
+    database = database,
+  }
+  -- Python cuts the list silently; here a cut list says so (absent otherwise).
+  if total > M.MAX_ITEMS then reply.truncated = true end
+  return reply
+end
+
+function OPS.get_timeline(ctx, arguments)
+  local timeline = timeline_from(ctx, arguments)
+  local tracks, cut = array(), false
+  for _, track_type in ipairs({ "video", "audio", "subtitle" }) do
+    local count = floor(tonumber(call(timeline, "GetTrackCount", track_type)) or 0)
+    for index = 1, count do
+      if #tracks >= M.MAX_ITEMS then cut = true break end
+      tracks[#tracks + 1] = {
+        type = track_type,
+        index = index,
+        name = data_of(call(timeline, "GetTrackName", track_type, index)),
+        enabled = data_of(call(timeline, "GetIsTrackEnabled", track_type, index)),
+        locked = data_of(call(timeline, "GetIsTrackLocked", track_type, index)),
+      }
+    end
+  end
+  local reply = {
+    name = data_of(call(timeline, "GetName")),
+    start_frame = data_of(call(timeline, "GetStartFrame")),
+    end_frame = data_of(call(timeline, "GetEndFrame")),
+    start_timecode = data_of(call(timeline, "GetStartTimecode")),
+    tracks = tracks,
+  }
+  if cut then reply.truncated = true end -- Python has no cap here; absent unless cut
+  return reply
+end
+
+-- The Lua bridge has no path policy (no media roots), so it never reports
+-- where a clip's file is: file_path is always the placeholder the Python bridge
+-- uses for a path outside its allowed roots, and "File Path" is never read.
+local HIDDEN_PATH = "<outside-allowed-roots>"
+
+function OPS.list_media(ctx)
+  local pool = call(current_project(ctx), "GetMediaPool")
+  local root = call_strict(pool, "GetRootFolder")
+  if root == nil or root == false then fail("operation_failed", "Resolve returned failure from GetRootFolder") end
+  local clips, pending, seen, visited, cut = array(), { root }, {}, 0, false
+  while #pending > 0 and #clips < M.MAX_ITEMS do
+    local folder = table.remove(pending)
+    local unique = call_strict(folder, "GetUniqueId")
+    unique = unique == nil and "None" or tostring(unique)
+    -- A folder seen before (a cycle, or one listed twice) is walked once.
+    if not seen[unique] then
+      seen[unique] = true
+      visited = visited + 1
+      if visited > M.MAX_ITEMS then cut = true break end
+      local list = call_strict(folder, "GetClipList")
+      if type(list) == "table" then
+        for i = 1, #list do
+          if #clips >= M.MAX_ITEMS then break end
+          local clip = list[i]
+          local props = call_strict(clip, "GetClipProperty")
+          if type(props) ~= "table" then props = {} end
+          clips[#clips + 1] = {
+            name = data_of(call_strict(clip, "GetName")),
+            file_path = HIDDEN_PATH,
+            duration = data_of(props["Duration"]),
+            fps = data_of(props["FPS"]),
+            resolution = data_of(props["Resolution"]),
+          }
+        end
+      end
+      local subs = call_strict(folder, "GetSubFolderList")
+      if type(subs) == "table" then
+        for i = 1, #subs do
+          if #pending >= M.MAX_ITEMS then cut = true break end
+          pending[#pending + 1] = subs[i]
+        end
+      end
+    end
+  end
+  return { clips = clips, truncated = cut or #clips >= M.MAX_ITEMS }
+end
+
+function OPS.get_render_formats(ctx)
+  local project = current_project(ctx)
+  local formats = call(project, "GetRenderFormats")
+  local current = call(project, "GetCurrentRenderFormatAndCodec")
+  local formats_data, cut_formats = to_data(falsy(formats) and {} or formats)
+  local current_data, cut_current = to_data(falsy(current) and {} or current)
+  local reply = { formats = formats_data, current = current_data }
+  if cut_formats or cut_current then reply.truncated = true end -- absent unless cut, as in Python
+  return reply
+end
+
 function OPS.shutdown(ctx)
   ctx.stop = "shutdown"
   return { stopping = true, mode = "exit" }
@@ -753,7 +1063,7 @@ local function handle(ctx, path, now)
   local err = type(result) == "table" and result or { message = tostring(result) }
   local reply_error = {
     code = type(err.code) == "string" and err.code or "operation_failed",
-    message = sub(tostring(err.message or err[1] or "operation failed"), 1, 300),
+    message = cut_chars(tostring(err.message or err[1] or "operation failed"), 300),
   }
   if type(err.details) == "table" then reply_error.details = err.details end
   return { id = id, ok = false, reply_to = reply_to, error = reply_error }

@@ -49,6 +49,10 @@ python scripts/resolve_lua_bridge.py status     # never touches Resolve
 python scripts/resolve_lua_bridge.py health
 python scripts/resolve_lua_bridge.py project
 python scripts/resolve_lua_bridge.py timelines
+python scripts/resolve_lua_bridge.py projects
+python scripts/resolve_lua_bridge.py timeline   # current; or --name "Edit 1" / --index 2
+python scripts/resolve_lua_bridge.py media
+python scripts/resolve_lua_bridge.py render-formats
 python scripts/resolve_lua_bridge.py bench -n 50
 python scripts/resolve_lua_bridge.py stop       # signed shutdown; the Console returns
 ```
@@ -76,20 +80,41 @@ they read the heartbeat once and remove nothing.
 
 ## What it can do
 
-Three read-only operations plus a stop:
+Every read-only operation of the Python bridge, plus a stop:
 
 | op | returns |
 |---|---|
 | `health` | product, version, edition, current page, current project, and the surface: operations, tier, transport, primitives found, limits |
+| `list_projects` | the current folder, the projects in it (capped at 8192), the current project, and the database (`DbType`, `DbName`; the server's `IpAddress` is dropped, as in Python) |
 | `get_project` | the current project's name, timeline count and current timeline |
 | `list_timelines` | name, index, start and end frame of each timeline (capped at 8192) |
+| `get_timeline` | one timeline's name, start/end frame, start timecode and its video, audio and subtitle tracks (name, enabled, locked). `timeline_name` picks it by exact name; without one, the current timeline |
+| `list_media` | the media-pool clips, folder by folder (name, duration, fps, resolution), capped at 8192 with `truncated`. **`file_path` is always `<outside-allowed-roots>`**: this bridge has no media-root policy, so it never says where a file is |
+| `get_render_formats` | the render formats Resolve offers and the current format and codec |
 | `shutdown` | ends the loop (signed like everything else) |
 
-`get_project` and `list_timelines` return the same shapes as the Python
-bridge's operations of the same name, and a test runs both against the same
-fake Resolve to keep it that way. `health` differs on purpose: it reports the
-tier, transport, Console primitives and limits, and has no `policy` (no
-operation here takes a path).
+Result shapes match the Python bridge's operations of the same name, except
+`health`, which differs on purpose: it reports the tier, transport, Console
+primitives and limits, and has no `policy` (no operation here takes a path). A
+test runs both bridges against equivalent fake Resolves to keep that so: same
+data, and for `get_timeline` the same error code and message for every kind of
+`timeline_name` (missing, wrong type, unknown, duplicated, huge). Differences
+that remain, all at the edges:
+
+- `list_media` hides every path, where Python shows those under its media roots.
+- A `timeline_name` that is not a string, or is longer than 4096 bytes, is
+  answered `not_found` without asking Resolve (Python asks, and finds nothing).
+  A timeline whose real name is longer than that cannot be picked by name here.
+- Where Python cuts a list silently (`list_projects`) or not at all
+  (`get_timeline` tracks, `get_render_formats`), a list cut at 8192 here
+  carries `truncated: true`; the key is absent otherwise. `list_media` also
+  stops (and says `truncated`) after 8192 folders. `get_timeline` looks for a
+  name among the first 8192 timelines only.
+- Lua has one number type, so a float argument with an integral value (`2.0`)
+  reads as `2` in an error message.
+
+Request arguments are only compared with what Resolve returns; none is ever
+passed into a Resolve call, used as a method or global name, or run.
 
 The MCP tools do not run over this transport yet: they go through the generic
 `call` operation, which this first cut deliberately leaves out. Use it from
@@ -245,8 +270,6 @@ serving on afterwards. A signed `stop` ended the loop and returned the Console.
 
 ## Follow-ups (ready, not in this change)
 
-- More named read operations through the same dispatch (bins, clips, timeline
-  items, markers, render jobs), each with a Python twin and parity test.
 - The generic `call` / `list_methods` / `get_attribute` / `release_handles`
   surface, so the MCP server itself can use this transport.
 - If a build's Console exposes `ffi`, a loopback socket would cut latency to
