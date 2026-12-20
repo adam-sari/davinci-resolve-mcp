@@ -303,12 +303,41 @@ _LUA_CANARY = """-- Installed by davinci-resolve-mcp as an enumeration canary.
 -- already looks, which persists:
 --   sudo ln -s "$(command -v python3)" /usr/local/bin/python3
 -- A python.org build creates that symlink for you. Restart Resolve after.
+-- It prints only the advice that fits the build and OS it runs in: a free
+-- 21.1 user told to set PYTHON3HOME is chasing a setting that cannot help.
+local app = rawget(_G, "resolve")
+local version = app and app.GetVersionString and app:GetVersionString() or nil
+local product = app and app.GetProductName and app:GetProductName() or ""
+local major, minor = tostring(version or ""):match("^(%d+)%.(%d+)")
+major, minor = tonumber(major), tonumber(minor)
+local free_21_1 = major and (major > 21 or (major == 21 and minor >= 1))
+  and not tostring(product):lower():find("studio", 1, true)
+local os_name = type(jit) == "table" and jit.os or ""
 print("Resolve is enumerating scripts. If the Python probe is missing:")
-print("- Resolve 21.1+ FREE: Python scripting moved to Studio, so .py scripts")
-print("  no longer list at all (issue #203). No Python setting changes that.")
-print("- Studio, or 21.0.x and earlier: Resolve cannot find a Python 3. Set")
-print("  PYTHON3HOME with launchctl setenv, or install a python.org build.")
-print("  Homebrew/pyenv/uv/conda are not looked at directly.")
+if version then
+  print("- This is " .. tostring(product) .. " " .. tostring(version) .. " (" .. os_name .. ").")
+end
+if free_21_1 then
+  print("- The FREE edition from 21.1 on: Python scripting moved to Studio, so .py")
+  print("  scripts no longer list at all (issue #203). No Python setting changes that.")
+  print("  For an opt-in, unsupported Lua bridge from Workspace > Console:")
+  print("  python scripts/install_resolve_bridge.py --lua-bridge")
+elseif version and os_name == "OSX" then
+  print("- Resolve cannot find a Python 3. Set PYTHON3HOME with launchctl setenv,")
+  print("  or install a python.org build. Homebrew/pyenv/uv/conda are not looked at directly.")
+elseif version and os_name == "Windows" then
+  print("- Resolve cannot find a Python 3: install a python.org build (the registry")
+  print("  entry its installer writes is what Resolve reads), or set PYTHON3HOME.")
+elseif version then
+  print("- Resolve cannot find a Python 3: set PYTHON3HOME to a Python 3 install, or")
+  print("  install the distribution's python3 where Resolve looks.")
+else
+  print("- Resolve 21.1+ FREE: Python scripting moved to Studio, so .py scripts")
+  print("  no longer list at all (issue #203). No Python setting changes that.")
+  print("- Studio, or 21.0.x and earlier: Resolve cannot find a Python 3. Set")
+  print("  PYTHON3HOME (launchctl setenv on macOS), or install a python.org build.")
+  print("  Homebrew/pyenv/uv/conda are not looked at directly.")
+end
 """
 
 
@@ -462,7 +491,139 @@ def fallback_python3() -> dict:
     return result
 
 
-def python_preflight() -> dict:
+#: The first release whose FREE edition no longer runs Python scripts (#203).
+_FREE_PYTHON_SCRIPTING_REMOVED = (21, 1)
+#: Uninstall entries Resolve writes on Windows (both registry views).
+_WINDOWS_UNINSTALL_KEYS = (
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+    r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+)
+
+
+def _parse_windows_display_version(value: object) -> tuple[int, ...] | None:
+    """Resolve's uninstall DisplayVersion folds patch and build into one field.
+
+    Measured once, on Windows 11: free 21.1.1.10 registers "21.1.10010" (patch
+    * 10000 + build) while Resolve.exe's own version resource reads 21.1.1.10.
+    A third field below 10000 cannot be split with confidence (patch 0 and
+    build N, or an older scheme), so only major.minor is returned for it: that
+    is all the free-21.1 check reads, and no build that does not exist is named.
+    """
+    parts = str(value or "").strip().split(".")
+    try:
+        numbers = [int(p) for p in parts if p != ""]
+    except ValueError:
+        return None
+    if len(numbers) == 3:
+        if numbers[2] >= 10000:
+            return (numbers[0], numbers[1], numbers[2] // 10000, numbers[2] % 10000)
+        return (numbers[0], numbers[1])
+    return tuple(numbers) or None
+
+
+def _windows_installed_resolve() -> list[dict]:
+    try:
+        import winreg  # type: ignore[import-not-found]
+    except ImportError:
+        return []
+    found = []
+    for key_path in _WINDOWS_UNINSTALL_KEYS:
+        try:
+            root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path)
+        except OSError:
+            continue
+        with root:
+            index = 0
+            while True:
+                try:
+                    name = winreg.EnumKey(root, index)
+                except OSError:
+                    break
+                index += 1
+                try:
+                    with winreg.OpenKey(root, name) as entry:
+                        display = str(winreg.QueryValueEx(entry, "DisplayName")[0])
+                        version = winreg.QueryValueEx(entry, "DisplayVersion")[0]
+                except OSError:
+                    continue
+                # "DaVinci Resolve" or "DaVinci Resolve Studio" — not the panels or the keyboard.
+                if display not in ("DaVinci Resolve", "DaVinci Resolve Studio"):
+                    continue
+                found.append({
+                    "product": display,
+                    "version": _parse_windows_display_version(version),
+                    "display_version": str(version),
+                    "edition": "studio" if "studio" in display.lower() else "free",
+                    "source": "Windows uninstall registry",
+                })
+    return found
+
+
+def _macos_installed_resolve() -> list[dict]:
+    import plistlib
+    found = []
+    for bundle in installed_app_bundles():
+        try:
+            with open(Path(bundle) / "Contents" / "Info.plist", "rb") as handle:
+                info = plistlib.load(handle)
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            continue
+        name = str(info.get("CFBundleDisplayName") or info.get("CFBundleName") or Path(bundle).stem)
+        raw = str(info.get("CFBundleShortVersionString") or info.get("CFBundleVersion") or "")
+        try:
+            version = tuple(int(p) for p in raw.split(".") if p.isdigit()) or None
+        except ValueError:
+            version = None
+        found.append({
+            "product": name,
+            "version": version,
+            # The bundle name is a hint, not proof: the direct download may be either.
+            "edition": "studio" if "studio" in name.lower() else "unknown",
+            "source": f"{bundle}/Contents/Info.plist",
+        })
+    return found
+
+
+def installed_resolve() -> list[dict]:
+    """Resolve installs this machine records, without Resolve running.
+
+    Windows reads the uninstall registry; macOS reads app bundles; Linux has no
+    fixed place, so it returns [] and nothing is claimed either way.
+    """
+    if sys.platform == "win32":
+        return _windows_installed_resolve()
+    if sys.platform == "darwin":
+        return _macos_installed_resolve()
+    return []
+
+
+def free_without_python(installs: list[dict]) -> dict | None:
+    """The install that will not list .py scripts at all: free edition, 21.1 or later."""
+    for item in installs:
+        version = item.get("version")
+        if item.get("edition") == "free" and version and tuple(version[:2]) >= _FREE_PYTHON_SCRIPTING_REMOVED:
+            return item
+    return None
+
+
+def _version_text(item: dict) -> str:
+    """The version as recorded, never a guess: the raw registry value when the
+    parsed one lost detail."""
+    parsed = ".".join(str(p) for p in item.get("version") or ())
+    raw = item.get("display_version")
+    return parsed if not raw or len(item.get("version") or ()) >= 4 else f"{parsed} (registry: {raw})"
+
+
+_FREE_21_1_ADVICE = (
+    "{product} {version} is the FREE edition, and Resolve 21.1 moved Python scripting "
+    "to Studio (issue #203): Workspace > Scripts will not list resolve_bridge_probe or "
+    "resolve_bridge at all, and no Python setting changes that. The opt-in, unsupported "
+    "Lua mailbox bridge runs from Workspace > Console instead: "
+    "python scripts/install_resolve_bridge.py --lua-bridge"
+)
+
+
+def python_preflight(installs: list[dict] | None = None) -> dict:
     """Will Resolve list the Python probe we are about to install?
 
     The trap is **macOS-only**: `/Library/Frameworks/...` and
@@ -480,7 +641,24 @@ def python_preflight() -> dict:
     system-wide `sudo` install they may not be permitted to run — issue #143,
     where free Resolve 21.0.4.5 ran the bridge on uv-managed CPython 3.12.13
     with no python.org Python on the machine at all.
+
+    `installs` defaults to what this machine records (`installed_resolve()`);
+    tests pass their own so the answer does not depend on the host.
     """
+    blocked = free_without_python(installed_resolve() if installs is None else installs)
+    if blocked is not None:
+        # Checked first and on every OS: no interpreter detail matters on a build
+        # that does not run Python scripts (#203). Before this, Windows and Linux
+        # answered True unconditionally and the next steps pointed at a menu
+        # entry that cannot exist.
+        return {
+            "framework_pythons": [],
+            "python3_home": None,
+            "fallback_python3": None,
+            "resolve_will_list_python_scripts": False,
+            "detected_install": blocked,
+            "advice": _FREE_21_1_ADVICE.format(product=blocked["product"], version=_version_text(blocked)),
+        }
     if sys.platform != "darwin":
         return {
             "framework_pythons": [],
@@ -907,6 +1085,15 @@ def next_steps(result: dict) -> list:
         # directory, so the guidance must not follow the override.
         "  4. Read ~/.config/davinci-resolve-mcp/host-model-probe.json",
     ]
+    detected = (result.get("python") or {}).get("detected_install")
+    if detected:
+        lines += [
+            "",
+            f"This machine has {detected['product']} {_version_text(detected)}: the FREE edition, 21.1 or",
+            "later. Step 3 will not find resolve_bridge_probe there (issue #203). The",
+            "opt-in, unsupported alternative is the Lua mailbox bridge:",
+            "  python scripts/install_resolve_bridge.py --lua-bridge",
+        ]
     count = canary_count(result)
     if count > 1:
         lines += [

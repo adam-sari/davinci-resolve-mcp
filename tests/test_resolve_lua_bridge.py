@@ -457,6 +457,97 @@ class PrivacyTests(unittest.TestCase):
         self.assertIn("UNSUPPORTED", report["warning"])
 
 
+class InstallerVersionGateTests(unittest.TestCase):
+    """liquidguru's first doc nit on #203: the preflight knew too little to stop
+    promising that .py scripts would list on free 21.1."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("install_resolve_bridge_lua", REPO / "scripts/install_resolve_bridge.py")
+        cls.installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.installer)
+
+    def test_the_windows_display_version_folds_patch_and_build(self) -> None:
+        parse = self.installer._parse_windows_display_version
+        self.assertEqual(parse("21.1.10010"), (21, 1, 1, 10))   # free 21.1.1.10, measured
+        self.assertEqual(parse("21.1.20010"), (21, 1, 2, 10))
+        self.assertEqual(parse("21.0.3.7"), (21, 0, 3, 7))
+        # A third field below 10000 is not split: no build that does not exist is named.
+        self.assertEqual(parse("21.1.14"), (21, 1))
+        self.assertIsNone(parse("not a version"))
+
+    def test_an_unsplit_version_is_shown_with_its_registry_value(self) -> None:
+        item = {"product": "DaVinci Resolve", "version": (21, 1), "display_version": "21.1.14", "edition": "free"}
+        self.assertEqual(self.installer._version_text(item), "21.1 (registry: 21.1.14)")
+        self.assertIn("registry: 21.1.14", self.installer.python_preflight(installs=[item])["advice"])
+
+    def test_free_21_1_on_any_os_will_not_list_python(self) -> None:
+        free = {"product": "DaVinci Resolve", "version": (21, 1, 1, 10), "edition": "free", "source": "t"}
+        for platform in ("win32", "linux", "darwin"):
+            with self.subTest(platform=platform), mock.patch.object(sys, "platform", platform), \
+                    mock.patch.object(self.installer, "installed_resolve", return_value=[free]):
+                preflight = self.installer.python_preflight()  # the default reads installed_resolve
+            self.assertFalse(preflight["resolve_will_list_python_scripts"])
+            self.assertIn("#203", preflight["advice"])
+            self.assertIn("--lua-bridge", preflight["advice"])
+            self.assertNotIn("PYTHON3HOME", preflight["advice"])
+
+    def test_studio_and_older_free_builds_are_unaffected(self) -> None:
+        for item in (
+            {"product": "DaVinci Resolve Studio", "version": (21, 1, 2, 10), "edition": "studio"},
+            {"product": "DaVinci Resolve", "version": (21, 0, 3, 7), "edition": "free"},
+            {"product": "DaVinci Resolve", "version": (21, 1, 0, 14), "edition": "unknown"},
+        ):
+            with self.subTest(item=item):
+                self.assertIsNone(self.installer.free_without_python([item]))
+
+    def test_next_steps_point_free_21_1_at_the_lua_bridge(self) -> None:
+        result = {"installed": [], "python": {"detected_install": {
+            "product": "DaVinci Resolve", "version": (21, 1, 1, 10), "edition": "free"}}}
+        text = "\n".join(self.installer.next_steps(result))
+        self.assertIn("--lua-bridge", text)
+        self.assertIn("21.1.1.10", text)
+
+    def test_the_canary_branches_on_the_build_it_runs_in(self) -> None:
+        canary = self.installer._LUA_CANARY
+        self.assertIn("GetVersionString", canary)
+        self.assertIn("free_21_1", canary)
+        self.assertIn("--lua-bridge", canary)
+
+    @needs_luajit
+    def test_the_canary_gives_each_build_and_os_its_own_advice(self) -> None:
+        def run(version, product, os_name):
+            runtime = _lupa_luajit.LuaRuntime(unpack_returned_tuples=True)
+            printed = []
+            runtime.globals().print = lambda *args: printed.append(" ".join(str(a) for a in args))
+            runtime.execute(f'jit = {{ os = "{os_name}" }}')
+            if version:
+                runtime.execute(f'resolve = {{ GetVersionString = function() return "{version}" end, '
+                                f'GetProductName = function() return "{product}" end }}')
+            runtime.execute(self.installer._LUA_CANARY)
+            return "\n".join(printed)
+
+        free = run("21.1.1.10", "DaVinci Resolve", "Windows")
+        self.assertIn("21.1.1.10", free)
+        self.assertIn("--lua-bridge", free)
+        self.assertNotIn("PYTHON3HOME", free)
+        mac = run("21.1.1.10", "DaVinci Resolve Studio", "OSX")
+        self.assertIn("launchctl", mac)
+        self.assertNotIn("--lua-bridge", mac)
+        linux = run("21.0.3.7", "DaVinci Resolve", "Linux")
+        self.assertIn("21.0.3.7", linux)
+        self.assertIn("PYTHON3HOME", linux)
+        self.assertNotIn("python.org", linux, "python.org ships no Linux installer")
+        self.assertNotIn("launchctl", linux)
+        windows = run("21.0.3.7", "DaVinci Resolve", "Windows")
+        self.assertIn("python.org", windows)
+        self.assertNotIn("launchctl", windows)
+        unknown = run(None, "", "")
+        self.assertIn("#203", unknown)
+
+
 # ── the Lua, run in LuaJIT ───────────────────────────────────────────────────
 
 

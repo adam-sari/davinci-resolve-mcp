@@ -1098,7 +1098,7 @@ class InstallerTargetTests(unittest.TestCase):
                 mock.patch.object(self.installer, "framework_pythons", lambda: list(frameworks)), \
                 mock.patch.object(self.installer, "python3_home_prefix", lambda: home), \
                 mock.patch.object(self.installer, "fallback_python3", lambda: fallback):
-            return self.installer.python_preflight()
+            return self.installer.python_preflight(installs=[])
 
     def test_no_python_at_all_is_the_silent_failure(self) -> None:
         preflight = self._darwin_preflight()
@@ -1277,7 +1277,8 @@ class InstallerTargetTests(unittest.TestCase):
             with self.subTest(platform=platform):
                 with mock.patch.object(_sys, "platform", platform), \
                         mock.patch.object(self.installer, "framework_pythons", lambda: []):
-                    preflight = self.installer.python_preflight()
+                    # installs=[]: the answer must not depend on what this host has installed.
+                    preflight = self.installer.python_preflight(installs=[])
                 self.assertIsNone(
                     preflight["advice"],
                     f"macOS framework-Python advice leaked onto {platform}",
