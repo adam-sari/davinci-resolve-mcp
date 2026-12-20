@@ -469,6 +469,73 @@ class InstallerVersionGateTests(unittest.TestCase):
         cls.installer = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.installer)
 
+    def test_the_registry_reader_keeps_resolve_and_tells_free_from_studio(self) -> None:
+        import types
+
+        entries = {
+            "free": {"DisplayName": "DaVinci Resolve", "DisplayVersion": "21.1.10010"},
+            "studio": {"DisplayName": "DaVinci Resolve Studio", "DisplayVersion": "20.3.2"},
+            "panels": {"DisplayName": "DaVinci Resolve Panels", "DisplayVersion": "2.1"},
+            "keyboard": {"DisplayName": "DaVinci Resolve Keyboard", "DisplayVersion": "1.0"},
+            "broken": {"DisplayName": "DaVinci Resolve"},  # no DisplayVersion
+        }
+
+        class Key:
+            def __init__(self, name=None):
+                self.name = name
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def open_key(parent, name):
+            if isinstance(parent, Key) and parent.name == "root":
+                return Key(name)
+            if name == self.installer._WINDOWS_UNINSTALL_KEYS[0]:
+                return Key("root")
+            raise OSError(2, "no such key")
+
+        def enum_key(root, index):
+            names = sorted(entries)
+            if index >= len(names):
+                raise OSError(259, "no more items")
+            return names[index]
+
+        def query(entry, value):
+            try:
+                return entries[entry.name][value], 1
+            except KeyError:
+                raise OSError(2, "no such value") from None
+
+        fake = types.SimpleNamespace(HKEY_LOCAL_MACHINE=object(), OpenKey=open_key, EnumKey=enum_key, QueryValueEx=query)
+        with mock.patch.dict(sys.modules, {"winreg": fake}):
+            found = self.installer._windows_installed_resolve()
+        found = sorted((item["product"], item["edition"], item["version"], item["display_version"]) for item in found)
+        self.assertEqual(found, [("DaVinci Resolve", "free", (21, 1, 1, 10), "21.1.10010"),
+                                 ("DaVinci Resolve Studio", "studio", (20, 3), "20.3.2")])
+
+    def test_the_bundle_reader_reads_info_plist_and_never_claims_free(self) -> None:
+        import plistlib
+
+        apps = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, apps, True)
+        bundles = []
+        for folder, info in (("DaVinci Resolve.app", {"CFBundleName": "DaVinci Resolve", "CFBundleShortVersionString": "21.1.1"}),
+                             ("DaVinci Resolve Studio.app", {"CFBundleDisplayName": "DaVinci Resolve Studio", "CFBundleVersion": "20.3"}),
+                             ("Broken.app", None)):
+            contents = apps / folder / "Contents"
+            contents.mkdir(parents=True)
+            if info is not None:
+                (contents / "Info.plist").write_bytes(plistlib.dumps(info))
+            bundles.append(str(apps / folder))
+        with mock.patch.object(self.installer, "installed_app_bundles", return_value=bundles):
+            found = self.installer._macos_installed_resolve()
+        found = sorted((item["product"], item["edition"], item["version"]) for item in found)
+        self.assertEqual(found, [("DaVinci Resolve", "unknown", (21, 1, 1)),
+                                 ("DaVinci Resolve Studio", "studio", (20, 3))])
+
     def test_the_windows_display_version_folds_patch_and_build(self) -> None:
         parse = self.installer._parse_windows_display_version
         self.assertEqual(parse("21.1.10010"), (21, 1, 1, 10))   # free 21.1.1.10, measured
